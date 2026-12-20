@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-numpy: NumPy-style arrays for Rattle. Point `path` at the `rattle/` folder of a Rattle checkout."""
+
+module(name = "rattle_numpy")
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",  # Change this if your checkout of anthropics/rattle is elsewhere.
+)

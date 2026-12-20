@@ -1,0 +1,6 @@
+rattle-numpy
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project builds on Rattle (https://github.com/anthropics/rattle), Copyright 2026 Anthropic PBC,
+also under the Apache License 2.0. It is an independent project, not affiliated with or endorsed
+by Anthropic, and not affiliated with the NumPy project.

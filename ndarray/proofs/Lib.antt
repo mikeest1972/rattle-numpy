@@ -1,0 +1,36 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The default tactic, and the lemmas about `specs/` that it needs, since tactics do no induction.
+-- What the tactic can't close is listed in the README, under "Proof status".
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.ndarray.specs use has_zero, product, upto
+from RattleGenerated.Prelude use List, [], false, length, pos, refl, true, ℤ, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use elements, lengths, replicate
+from std.Bool use false≢true
+from std.List use append-nil, append_assoc
+
+-- A zero anywhere in a shape makes it hold no elements.
+pub product-zero : (ds : List ℕ) → has_zero ds ≡ true → product ds ≡ 0
+product-zero [] h = absurd (false≢true h)
+product-zero (d ∷ ds) h = grind (product-zero ds)
+
+-- A shape with no zero holds at least one element, so its size never shrinks as axes are added.
+pub product-positive : (ds : List ℕ) → has_zero ds ≡ false → 1 ≤ product ds
+product-positive [] _ = omega
+product-positive (d ∷ ds) h = grind (product-positive ds)
+
+pub length-upto : (n : ℕ) → length (upto n) ≡ n
+length-upto zero = refl
+length-upto (suc n) = grind (lengths, length-upto n)
+
+pub replicate-snoc : (n : ℕ) (v : ℤ) → replicate n v ++ [ v ] ≡ replicate (suc n) v
+replicate-snoc zero v = grind (elements)
+replicate-snoc (suc n) v = grind (elements, replicate-snoc n v)
+
+pub ruleset default_tactic =
+  (auto, append-nil, append_assoc, elements, lengths, product-zero, product-positive, length-upto, replicate-snoc)

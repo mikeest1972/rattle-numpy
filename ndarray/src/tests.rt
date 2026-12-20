@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Each test checks one answer that NumPy gives. The comment above it is the Python.
+
+use super::*;
+
+fn check(condition: bool) {
+    if !condition {
+        abort();
+    }
+}
+
+/// `np.arange(6).reshape(2, 3)`
+fn two_by_three() -> NdArray {
+    match arange(6).reshape(&[2, 3]) {
+        Ok(a) => a,
+        Err(_) => abort(),
+    }
+}
+
+// np.zeros((2, 3)).shape == (2, 3) and .size == 6
+#[test]
+fn zeros_has_its_shape() {
+    match zeros(&[2, 3]) {
+        Some(a) => check(a.ndim() == 2 && a.size() == 6 && a.sum() == 0),
+        None => abort(),
+    }
+}
+
+// np.zeros((2**40, 2**40)) raises; np.zeros((2**40, 2**40, 0)) is empty
+#[test]
+fn size_overflow_is_none_unless_a_dim_is_zero() {
+    let big = 1usize << 40;
+    check(size_of(&[big, big]).is_none());
+    check(matches!(size_of(&[big, big, 0]), Some(0)));
+}
+
+// np.arange(6).reshape(2, 3)[1, 2] == 5
+#[test]
+fn indexes_row_major() {
+    let a = two_by_three();
+    check(matches!(a.get(&[1, 2]), Some(5)));
+    check(matches!(a.get(&[0, 1]), Some(1)));
+}
+
+// np.arange(6).reshape(2, 3)[2, 0] raises IndexError
+#[test]
+fn out_of_bounds_is_none() {
+    let a = two_by_three();
+    check(a.get(&[2, 0]).is_none());
+    check(a.get(&[0, 3]).is_none());
+    check(a.get(&[0]).is_none());
+}
+
+// np.arange(6).reshape(4, 2) raises ValueError
+#[test]
+fn reshape_refuses_a_wrong_size() {
+    check(arange(6).reshape(&[4, 2]).is_err());
+}
+
+// (np.arange(6).reshape(2, 3).T)[2, 1] == 5
+#[test]
+fn transposes() {
+    match two_by_three().transpose() {
+        Some(t) => check(t.shape()[0] == 3 && matches!(t.get(&[2, 1]), Some(5))),
+        None => abort(),
+    }
+}
+
+// (np.arange(3) + np.arange(3) * 10).tolist() == [0, 11, 22]
+#[test]
+fn adds_and_multiplies() {
+    let a = arange(3);
+    let tens = a.scalar(10, Op::Mul);
+    match a.add(&tens) {
+        Some(c) => check(matches!(c.get(&[2]), Some(22)) && c.sum() == 33),
+        None => abort(),
+    }
+}
+
+// np.arange(3) + np.arange(4) raises ValueError (no broadcasting yet)
+#[test]
+fn mismatched_shapes_are_none() {
+    check(arange(3).add(&arange(4)).is_none());
+}
+
+// np.array([2**63 - 1], dtype=np.int64) + 1 wraps to -2**63
+#[test]
+fn int64_wraps() {
+    match full(&[1], i64::MAX) {
+        Some(a) => check(matches!(a.scalar(1, Op::Add).get(&[0]), Some(i64::MIN))),
+        None => abort(),
+    }
+}
+
+// np.arange(6).max() == 5, np.arange(6).min() == 0
+#[test]
+fn max_and_min() {
+    let a = arange(6);
+    check(matches!(a.max(), Some(5)) && matches!(a.min(), Some(0)));
+    check(arange(0).max().is_none());
+}
+
+// np.dot(np.arange(4), np.arange(4)) == 14
+#[test]
+fn dots() {
+    check(matches!(arange(4).dot(&arange(4)), Some(14)));
+}
+
+// (np.arange(6).reshape(2, 3) @ np.arange(6).reshape(3, 2)).tolist() == [[10, 13], [28, 40]]
+#[test]
+fn multiplies_matrices() {
+    let b = match arange(6).reshape(&[3, 2]) {
+        Ok(b) => b,
+        Err(_) => abort(),
+    };
+    match two_by_three().matmul(&b) {
+        Some(c) => check(
+            matches!(c.get(&[0, 0]), Some(10))
+                && matches!(c.get(&[0, 1]), Some(13))
+                && matches!(c.get(&[1, 0]), Some(28))
+                && matches!(c.get(&[1, 1]), Some(40)),
+        ),
+        None => abort(),
+    }
+}

@@ -1,0 +1,152 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the contracts of `src/lib.rt` mean. This file is the whole specification of the crate:
+-- to trust a contract, read the definitions that it names here.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, ltb, pos, true, ℕ, ℤ,
+    ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌-ℤ◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌
+from Rattle.core.specs.Numbers.Int use wrapped
+from Rattle.ndarray.types use Add, Mul, Op, Sub
+from RattleIntegers.Integer use ltb_ℤ
+from native.List use get_or, replicate
+
+-- ---- Arrays
+
+-- How contracts see an `NdArray`: its dimensions, and its elements in row-major order.
+pub record Array : Type 0 where
+  pub shape : List ℕ
+  pub data : List ℤ
+
+abbrev pub array : List ℕ → List ℤ → Array
+array shape data = record { shape = shape; data = data }
+
+-- How many elements a shape holds. The empty shape, a scalar, holds one.
+abbrev pub product : List ℕ → ℕ
+product [] = 1
+product (d ∷ ds) = d * product ds
+
+abbrev pub has_zero : List ℕ → Bool
+has_zero [] = false
+has_zero (d ∷ ds) = eqb d 0 || has_zero ds
+
+-- The length of one axis, or 0 past the last.
+abbrev pub dim : List ℕ → ℕ → ℕ
+dim shape axis = get_or shape axis 0
+
+-- One element, or 0 past the end. Contracts use it only within bounds.
+abbrev pub at : List ℤ → ℕ → ℤ
+at xs p = get_or xs p (pos 0)
+
+-- ---- Making arrays
+
+abbrev pub filled : List ℕ → ℤ → Array
+filled shape v = array shape (replicate (product shape) v)
+
+-- 0, 1, .., n - 1
+abbrev pub upto : ℕ → List ℤ
+upto zero = []
+upto (suc n) = upto n ++ [ pos n ]
+
+-- `Ok value` if `Holds`, and otherwise `Err` of what was passed in.
+abbrev pub OkIf : {A B : Type 0} → Result A B → (Holds : Type 0) → A → B → Type 0
+OkIf result Holds value back = elim result [ Ok it ↦ Holds × (it ≡ value) | Err e ↦ (¬ Holds) × (e ≡ back) ]
+
+-- ---- Indexing
+
+-- Whether an index has one coordinate per axis, each within its axis.
+abbrev pub fits : List ℕ → List ℕ → Bool
+fits [] [] = true
+fits [] (_ ∷ _) = false
+fits (_ ∷ _) [] = false
+fits (d ∷ ds) (i ∷ js) = ltb i d && fits ds js
+
+-- The row-major offset of an index, by Horner's rule: ((i0 * d1 + i1) * d2 + i2) ..
+abbrev pub offset_from : ℕ → List ℕ → List ℕ → ℕ
+offset_from acc [] _ = acc
+offset_from acc (_ ∷ _) [] = acc
+offset_from acc (d ∷ ds) (i ∷ js) = offset_from (acc * d + i) ds js
+
+abbrev pub offset : List ℕ → List ℕ → ℕ
+offset shape index = offset_from 0 shape index
+
+-- `a[index]`: the element there, or `None` if the index doesn't fit the shape.
+abbrev pub lookup : Array → List ℕ → Option ℤ
+lookup a index = cond (fits a.shape index) (Some (at a.data (offset a.shape index))) None
+
+-- ---- Element-wise arithmetic, which wraps at 64 bits as NumPy's int64 does
+
+abbrev pub apply : Op → ℤ → ℤ → ℤ
+apply Add a b = wrapped 64 (a +ℤ b)
+apply Sub a b = wrapped 64 (a -ℤ b)
+apply Mul a b = wrapped 64 (a *ℤ b)
+
+-- ---- Reductions
+
+-- The exact sum, over the integers. `sum` returns it wrapped to 64 bits.
+abbrev pub total : List ℤ → ℤ
+total [] = pos 0
+total (x ∷ xs) = x +ℤ total xs
+
+abbrev pub larger : ℤ → ℤ → ℤ
+larger a b = cond (ltb_ℤ a b) b a
+
+abbrev pub smaller : ℤ → ℤ → ℤ
+smaller a b = cond (ltb_ℤ b a) b a
+
+abbrev pub max_from : ℤ → List ℤ → ℤ
+max_from best [] = best
+max_from best (x ∷ xs) = max_from (larger best x) xs
+
+abbrev pub min_from : ℤ → List ℤ → ℤ
+min_from best [] = best
+min_from best (x ∷ xs) = min_from (smaller best x) xs
+
+abbrev pub maximum : List ℤ → Option ℤ
+maximum [] = None
+maximum (x ∷ xs) = Some (max_from x xs)
+
+abbrev pub minimum : List ℤ → Option ℤ
+minimum [] = None
+minimum (x ∷ xs) = Some (min_from x xs)
+
+-- ---- Linear algebra
+
+-- The first `n` terms of a dot product, accumulated with wrapping as the code does.
+abbrev pub dot_upto : (ℕ → ℤ) → (ℕ → ℤ) → ℕ → ℤ
+dot_upto x y zero = pos 0
+dot_upto x y (suc t) = wrapped 64 (dot_upto x y t +ℤ wrapped 64 (x t *ℤ y t))
+
+abbrev pub CanDot : Array → Array → Type 0
+CanDot a b = (length a.shape ≡ 1) × (length b.shape ≡ 1) × (length a.data ≡ length b.data)
+
+-- f 0, f 1, .., f (m - 1)
+abbrev pub row : (ℕ → ℤ) → ℕ → List ℤ
+row f zero = []
+row f (suc m) = row f m ++ [ f m ]
+
+-- An n × m matrix whose entry at (i, j) is f i j, in row-major order.
+abbrev pub table : (ℕ → ℕ → ℤ) → ℕ → ℕ → List ℤ
+table f zero m = []
+table f (suc n) m = table f n m ++ row (f n) m
+
+abbrev pub transposed : Array → Array
+transposed a =
+  let rows = dim a.shape 0 in
+  let cols = dim a.shape 1 in
+  array [ cols, rows ] (table (λ j i. at a.data (i * cols + j)) cols rows)
+
+-- Entry (i, j) of the product of an n × k matrix `a` and a k × m matrix `b`.
+abbrev pub product_entry : List ℤ → List ℤ → (k m : ℕ) → ℕ → ℕ → ℤ
+product_entry a b k m i j = dot_upto (λ t. at a (i * k + t)) (λ t. at b (t * m + j)) k
+
+abbrev pub CanMatmul : Array → Array → Type 0
+CanMatmul a b = (length a.shape ≡ 2) × (length b.shape ≡ 2) × (dim b.shape 0 ≡ dim a.shape 1)
+
+abbrev pub matmul : Array → Array → Array
+matmul a b =
+  let n = dim a.shape 0 in
+  let k = dim a.shape 1 in
+  let m = dim b.shape 1 in
+  array [ n, m ] (table (product_entry a.data b.data k m) n m)

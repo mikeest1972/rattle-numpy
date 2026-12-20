@@ -1,0 +1,489 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! NumPy-style n-dimensional arrays of `i64`, with contracts.
+//!
+//! An `NdArray` is a shape and a row-major buffer. Its invariant says that the buffer holds
+//! exactly as many elements as the shape asks for, so no method can index past its end.
+//! Contracts see an array as `specs.Array`: a list of dimensions and a list of integers.
+//!
+//! Integer arithmetic wraps at 64 bits, as NumPy's `int64` does. Contracts say so with
+//! `wrapped 64`, and `sum` also promises the exact total whenever that total fits.
+
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+
+ghost { from Rattle.core.specs.Numbers.Int use Fits, SomeIf, TrueIf, wrapped };
+ghost { from native.List use drop, get_or, replicate, take };
+ghost { from std.List use map, zip_with };
+
+#[cfg(test)]
+mod tests;
+
+/// An element-wise operation, as `np.add`, `np.subtract` and `np.multiply` are.
+#[derive(Clone, Copy)]
+pub enum Op {
+    Add,
+    Sub,
+    Mul,
+}
+
+/// An n-dimensional array of `i64`, like `np.ndarray` with `dtype=np.int64`.
+#[derive(Drop)]
+pub struct NdArray {
+    shape: Vec<usize>,
+    data: Vec<i64>,
+    ghost sized: { length data ≡ specs.product shape },
+}
+
+impl Model for NdArray {
+    ghost Value = { specs.Array };
+    ghost NdArray = { λ shape data. specs.array shape data };
+}
+
+// ---- Making arrays
+
+/// How many elements an array of this shape has, or `None` if that doesn't fit in a `usize`.
+/// NumPy raises `ValueError: array is too big` instead.
+pub fn size_of(shape: &[usize]) -> Option<usize>
+    ensures { SomeIf result (specs.product shape.now < 2 ^ usize_bits) (specs.product shape.now) }
+{
+    // A zero anywhere makes the product 0, even where a prefix of the shape would overflow.
+    for &dim in shape {
+        if dim == 0 {
+            return Some(0);
+        }
+    }
+    let mut size: usize = 1;
+    for &d in shape {
+        match size.checked_mul(d) {
+            Some(next) => size = next,
+            None => return None,
+        }
+    }
+    Some(size)
+}
+
+/// `np.full(shape, value, dtype=np.int64)`
+pub fn full(shape: &[usize], value: i64) -> Option<NdArray>
+    ensures { SomeIf result (specs.product shape.now < 2 ^ usize_bits) (specs.filled shape.now value) }
+{
+    let Some(size) = size_of(shape) else { return None };
+    Some(NdArray { shape: copy_dims(shape), data: fill(size, value) })
+}
+
+/// `np.zeros(shape, dtype=np.int64)`
+pub fn zeros(shape: &[usize]) -> Option<NdArray>
+    ensures { SomeIf result (specs.product shape.now < 2 ^ usize_bits) (specs.filled shape.now (pos 0)) }
+{
+    full(shape, 0)
+}
+
+/// `np.ones(shape, dtype=np.int64)`
+pub fn ones(shape: &[usize]) -> Option<NdArray>
+    ensures { SomeIf result (specs.product shape.now < 2 ^ usize_bits) (specs.filled shape.now (pos 1)) }
+{
+    full(shape, 1)
+}
+
+/// `np.arange(n)`: the one-dimensional array `0, 1, .., n - 1`.
+pub fn arange(n: usize) -> NdArray
+    requires { n ≤ 2 ^ 63 }
+    ensures { result ≡ specs.array [ n ] (specs.upto n) }
+{
+    let mut shape = Vec::new();
+    shape.push(n);
+    NdArray { shape, data: count_up(n) }
+}
+
+/// `np.array(data).reshape(shape)`. It gives `data` back if the sizes differ.
+pub fn from_vec(shape: &[usize], data: Vec<i64>) -> Result<NdArray, Vec<i64>>
+    ensures { specs.OkIf result (length data ≡ specs.product shape.now) (specs.array shape.now data) data }
+{
+    let Some(size) = size_of(shape) else { return Err(data) };
+    if size != data.len() {
+        return Err(data);
+    }
+    Ok(NdArray { shape: copy_dims(shape), data })
+}
+
+impl NdArray {
+    // ---- What an array is
+
+    /// `a.shape`
+    pub fn shape(&self) -> &[usize]
+        ensures { result.now ≡ self.now.shape }
+    {
+        self.shape.as_slice()
+    }
+
+    /// `a.ndim`
+    pub fn ndim(&self) -> usize
+        ensures { result ≡ length self.now.shape }
+    {
+        self.shape.len()
+    }
+
+    /// `a.size`
+    pub fn size(&self) -> usize
+        ensures { result ≡ length self.now.data }
+        ensures matches_shape { result ≡ specs.product self.now.shape }
+    {
+        self.data.len()
+    }
+
+    /// `a.ravel()` without the copy: the elements in row-major order.
+    pub fn data(&self) -> &[i64]
+        ensures { result.now ≡ self.now.data }
+    {
+        self.data.as_slice()
+    }
+
+    // ---- Indexing
+
+    /// `a[i, j, ..]`, or `None` where NumPy raises `IndexError`. Negative indices aren't supported.
+    pub fn get(&self, index: &[usize]) -> Option<i64>
+        ensures { result ≡ specs.lookup self.now index.now }
+    {
+        let Some(offset) = offset_of(self.shape.as_slice(), index) else { return None };
+        Some(self.data[offset])
+    }
+
+    // ---- Changing the shape
+
+    /// `a.reshape(shape)`. It gives the array back unchanged if the sizes differ.
+    pub fn reshape(mut self, shape: &[usize]) -> Result<NdArray, NdArray>
+        ensures {
+            specs.OkIf result (specs.product shape.now ≡ length self.data) (specs.array shape.now self.data) self
+        }
+    {
+        let fits = match size_of(shape) {
+            Some(size) => size == self.data.len(),
+            None => false,
+        };
+        if !fits {
+            return Err(self);
+        }
+        self.shape = copy_dims(shape);
+        Ok(self)
+    }
+
+    /// `a.ravel()`: the same elements as a one-dimensional array.
+    pub fn ravel(mut self) -> NdArray
+        ensures { result ≡ specs.array [ length self.data ] self.data }
+    {
+        let mut shape = Vec::new();
+        shape.push(self.data.len());
+        self.shape = shape;
+        self
+    }
+
+    /// `a.T` for a matrix, or `None` unless the array has two dimensions.
+    pub fn transpose(&self) -> Option<NdArray>
+        ensures { SomeIf result (length self.now.shape ≡ 2) (specs.transposed self.now) }
+    {
+        if self.shape.len() != 2 {
+            return None;
+        }
+        let rows = self.shape[0];
+        let cols = self.shape[1];
+        let mut shape = Vec::new();
+        shape.push(cols);
+        shape.push(rows);
+        Some(NdArray { shape, data: transpose_data(self.data.as_slice(), rows, cols) })
+    }
+
+    // ---- Element-wise arithmetic
+
+    /// `op(a, b)` for two arrays of the same shape, or `None` where NumPy would have to broadcast.
+    pub fn combine(&self, other: &NdArray, op: Op) -> Option<NdArray>
+        ensures {
+            SomeIf result (self.now.shape ≡ other.now.shape)
+                (specs.array self.now.shape (zip_with (specs.apply op) self.now.data other.now.data))
+        }
+    {
+        if !same_dims(self.shape.as_slice(), other.shape.as_slice()) {
+            return None;
+        }
+        let data = zip(self.data.as_slice(), other.data.as_slice(), op);
+        Some(NdArray { shape: copy_dims(self.shape.as_slice()), data })
+    }
+
+    /// `a + b`
+    pub fn add(&self, other: &NdArray) -> Option<NdArray>
+        ensures {
+            SomeIf result (self.now.shape ≡ other.now.shape)
+                (specs.array self.now.shape (zip_with (specs.apply types.Add) self.now.data other.now.data))
+        }
+    {
+        self.combine(other, Op::Add)
+    }
+
+    /// `a - b`
+    pub fn sub(&self, other: &NdArray) -> Option<NdArray>
+        ensures {
+            SomeIf result (self.now.shape ≡ other.now.shape)
+                (specs.array self.now.shape (zip_with (specs.apply types.Sub) self.now.data other.now.data))
+        }
+    {
+        self.combine(other, Op::Sub)
+    }
+
+    /// `a * b`, element by element
+    pub fn mul(&self, other: &NdArray) -> Option<NdArray>
+        ensures {
+            SomeIf result (self.now.shape ≡ other.now.shape)
+                (specs.array self.now.shape (zip_with (specs.apply types.Mul) self.now.data other.now.data))
+        }
+    {
+        self.combine(other, Op::Mul)
+    }
+
+    /// `op(a, value)`: a scalar broadcast to every element, as in `a + 3` or `a * 2`.
+    pub fn scalar(&self, value: i64, op: Op) -> NdArray
+        ensures { result ≡ specs.array self.now.shape (map (λ x. specs.apply op x value) self.now.data) }
+    {
+        let data = with_each(self.data.as_slice(), value, op);
+        NdArray { shape: copy_dims(self.shape.as_slice()), data }
+    }
+
+    // ---- Reductions
+
+    /// `a.sum()`, which wraps at 64 bits as NumPy's does.
+    pub fn sum(&self) -> i64
+        ensures { result ≡ wrapped 64 (specs.total self.now.data) }
+        ensures exact { Fits 64 (specs.total self.now.data) → result ≡ specs.total self.now.data }
+    {
+        total(self.data.as_slice())
+    }
+
+    /// `a.max()`, or `None` for an empty array, where NumPy raises `ValueError`.
+    pub fn max(&self) -> Option<i64>
+        ensures { result ≡ specs.maximum self.now.data }
+    {
+        largest(self.data.as_slice())
+    }
+
+    /// `a.min()`, or `None` for an empty array, where NumPy raises `ValueError`.
+    pub fn min(&self) -> Option<i64>
+        ensures { result ≡ specs.minimum self.now.data }
+    {
+        smallest(self.data.as_slice())
+    }
+
+    // ---- Linear algebra
+
+    /// `np.dot(a, b)` for two vectors of the same length, or `None`.
+    pub fn dot(&self, other: &NdArray) -> Option<i64>
+        ensures {
+            SomeIf result (specs.CanDot self.now other.now)
+                (specs.dot_upto (specs.at self.now.data) (specs.at other.now.data) (length self.now.data))
+        }
+    {
+        if self.shape.len() != 1 || other.shape.len() != 1 || self.data.len() != other.data.len() {
+            return None;
+        }
+        Some(dot_slices(self.data.as_slice(), other.data.as_slice()))
+    }
+
+    /// `a @ b` for an `n × k` and a `k × m` matrix, or `None` if the shapes don't fit.
+    pub fn matmul(&self, other: &NdArray) -> Option<NdArray>
+        ensures { SomeIf result (specs.CanMatmul self.now other.now) (specs.matmul self.now other.now) }
+    {
+        if self.shape.len() != 2 || other.shape.len() != 2 {
+            return None;
+        }
+        let n = self.shape[0];
+        let k = self.shape[1];
+        let m = other.shape[1];
+        if other.shape[0] != k {
+            return None;
+        }
+        let mut shape = Vec::new();
+        shape.push(n);
+        shape.push(m);
+        let data = matmul_data(self.data.as_slice(), other.data.as_slice(), n, k, m);
+        Some(NdArray { shape, data })
+    }
+}
+
+// ---- The loops, over plain slices so that their invariants stay short
+
+fn copy_dims(dims: &[usize]) -> Vec<usize>
+    ensures { result ≡ dims.now }
+{
+    let mut copy = Vec::new();
+    for &d in dims {
+        copy.push(d);
+    }
+    copy
+}
+
+fn same_dims(a: &[usize], b: &[usize]) -> bool
+    ensures { TrueIf result (a.now ≡ b.now) }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn fill(n: usize, value: i64) -> Vec<i64>
+    ensures { result ≡ replicate n value }
+{
+    let mut data = Vec::new();
+    for i in 0..n {
+        data.push(value);
+    }
+    data
+}
+
+fn count_up(n: usize) -> Vec<i64>
+    requires { n ≤ 2 ^ 63 }
+    ensures { result ≡ specs.upto n }
+{
+    let mut data = Vec::new();
+    for i in 0..n {
+        data.push(i as i64);
+    }
+    data
+}
+
+/// Where `index` lies in a row-major buffer of this shape, by Horner's rule.
+fn offset_of(shape: &[usize], index: &[usize]) -> Option<usize>
+    requires { specs.product shape.now < 2 ^ usize_bits }
+    ensures { SomeIf result (specs.fits shape.now index.now ≡ true) (specs.offset shape.now index.now) }
+    ensures below { (o : ℕ) → result ≡ Some o → o < specs.product shape.now }
+{
+    if index.len() != shape.len() {
+        return None;
+    }
+    let mut offset: usize = 0;
+    for axis in 0..index.len() {
+        let i = index[axis];
+        let d = shape[axis];
+        if i >= d {
+            return None;
+        }
+        offset = offset * d + i;
+    }
+    Some(offset)
+}
+
+fn apply(op: Op, a: i64, b: i64) -> i64
+    ensures { result ≡ specs.apply op a b }
+{
+    match op {
+        Op::Add => a.wrapping_add(b),
+        Op::Sub => a.wrapping_sub(b),
+        Op::Mul => a.wrapping_mul(b),
+    }
+}
+
+fn zip(a: &[i64], b: &[i64], op: Op) -> Vec<i64>
+    requires { length a.now ≡ length b.now }
+    ensures { result ≡ zip_with (specs.apply op) a.now b.now }
+{
+    let mut out = Vec::new();
+    for i in 0..a.len() {
+        out.push(apply(op, a[i], b[i]));
+    }
+    out
+}
+
+fn with_each(a: &[i64], value: i64, op: Op) -> Vec<i64>
+    ensures { result ≡ map (λ x. specs.apply op x value) a.now }
+{
+    let mut out = Vec::new();
+    for &x in a {
+        out.push(apply(op, x, value));
+    }
+    out
+}
+
+fn total(xs: &[i64]) -> i64
+    ensures { result ≡ wrapped 64 (specs.total xs.now) }
+    ensures exact { Fits 64 (specs.total xs.now) → result ≡ specs.total xs.now }
+{
+    let mut acc: i64 = 0;
+    for &x in xs {
+        acc = acc.wrapping_add(x);
+    }
+    acc
+}
+
+fn largest(xs: &[i64]) -> Option<i64>
+    ensures { result ≡ specs.maximum xs.now }
+{
+    if xs.len() == 0 {
+        return None;
+    }
+    let mut best = xs[0];
+    for &x in &xs[1..] {
+        if best < x {
+            best = x;
+        }
+    }
+    Some(best)
+}
+
+fn smallest(xs: &[i64]) -> Option<i64>
+    ensures { result ≡ specs.minimum xs.now }
+{
+    if xs.len() == 0 {
+        return None;
+    }
+    let mut best = xs[0];
+    for &x in &xs[1..] {
+        if x < best {
+            best = x;
+        }
+    }
+    Some(best)
+}
+
+fn dot_slices(a: &[i64], b: &[i64]) -> i64
+    requires { length a.now ≡ length b.now }
+    ensures { result ≡ specs.dot_upto (specs.at a.now) (specs.at b.now) (length a.now) }
+{
+    let mut acc: i64 = 0;
+    for t in 0..a.len() {
+        acc = acc.wrapping_add(a[t].wrapping_mul(b[t]));
+    }
+    acc
+}
+
+fn transpose_data(data: &[i64], rows: usize, cols: usize) -> Vec<i64>
+    requires { length data.now ≡ rows * cols }
+    ensures { result ≡ specs.table (λ j i. specs.at data.now (i * cols + j)) cols rows }
+{
+    let mut out = Vec::new();
+    for j in 0..cols {
+        for i in 0..rows {
+            out.push(data[i * cols + j]);
+        }
+    }
+    out
+}
+
+fn matmul_data(a: &[i64], b: &[i64], n: usize, k: usize, m: usize) -> Vec<i64>
+    requires { (length a.now ≡ n * k) × (length b.now ≡ k * m) }
+    ensures { result ≡ specs.table (specs.product_entry a.now b.now k m) n m }
+{
+    let mut out = Vec::new();
+    for i in 0..n {
+        for j in 0..m {
+            let mut acc: i64 = 0;
+            for t in 0..k {
+                acc = acc.wrapping_add(a[i * k + t].wrapping_mul(b[t * m + j]));
+            }
+            out.push(acc);
+        }
+    }
+    out
+}

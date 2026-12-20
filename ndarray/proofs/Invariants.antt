@@ -1,0 +1,132 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One invariant for each loop of `src/lib.rt`. All the loops are in its private helpers, which
+-- work on plain slices, so each invariant names only that helper's arguments and locals.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, [], false, length, true, ℕ, ℤ, ◌*◌, ◌++◌, ◌+◌, ◌+ℤ◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use wrapped
+from Rattle.ndarray.crate.given use
+    copy_dims-given, count_up-given, dot_slices-given, fill-given, largest-given, matmul_data-given,
+    offset_of-given, same_dims-given, size_of-given, smallest-given, total-given, transpose_data-given,
+    with_each-given, zip-given
+from Rattle.ndarray.specs use
+    apply, at, dot_upto, fits, has_zero, max_from, min_from, offset, offset_from, product,
+    product_entry, row, table, total, upto
+from native.List use drop, replicate, take
+from std.List use map, zip_with
+
+abbrev pub size_of {𝓁} : size_of-given {𝓁, _}
+size_of = record {
+  -- No zero so far: a zero in the shape is one in what is left.
+  loop-dim = λ now. has_zero now.shape.now ≡ has_zero now.dim-iterator;
+  -- `size` is the product of what is done, and what is left has no zero.
+  loop-d = λ now.
+      (now.size * product now.d-iterator ≡ product now.shape.now)
+      × (has_zero now.d-iterator ≡ false)
+      × (1 ≤ now.size);
+}
+
+abbrev pub copy_dims {𝓁} : copy_dims-given {𝓁, _}
+copy_dims = record {
+  loop-d = λ now. now.copy ++ now.d-iterator ≡ now.dims.now;
+}
+
+abbrev pub same_dims {𝓁} : same_dims-given {𝓁, _}
+same_dims = record {
+  loop-i = λ now.
+      (length now.a.now ≡ length now.b.now) × (take now.i now.a.now ≡ take now.i now.b.now);
+}
+
+abbrev pub fill {𝓁} : fill-given {𝓁, _}
+fill = record {
+  loop-i = λ now. now.data ≡ replicate now.i now.value;
+}
+
+abbrev pub count_up {𝓁} : count_up-given {𝓁, _}
+count_up = record {
+  loop-i = λ now. (now.data ≡ upto now.i) × (now.n ≤ 2 ^ 63);
+}
+
+abbrev pub offset_of {𝓁} : offset_of-given {𝓁, _}
+offset_of = record {
+  -- What is done is in bounds, and `offset` is its offset within the axes done so far.
+  loop-axis = λ now.
+      let shape = now.shape.now in
+      let index = now.index.now in
+      (length index ≡ length shape)
+      × (fits shape index ≡ fits (drop now.axis shape) (drop now.axis index))
+      × (offset shape index ≡ offset_from now.offset (drop now.axis shape) (drop now.axis index))
+      × (now.offset < product (take now.axis shape));
+}
+
+abbrev pub zip {𝓁} : zip-given {𝓁, _}
+zip = record {
+  loop-i = λ now.
+      (length now.a.now ≡ length now.b.now)
+      × (now.out ≡ zip_with (apply now.op) (take now.i now.a.now) (take now.i now.b.now));
+}
+
+abbrev pub with_each {𝓁} : with_each-given {𝓁, _}
+with_each = record {
+  loop-x = λ now.
+      now.out ++ map (λ x. apply now.op x now.value) now.x-iterator
+      ≡ map (λ x. apply now.op x now.value) now.a.now;
+}
+
+abbrev pub total {𝓁} : total-given {𝓁, _}
+total = record {
+  loop-x = λ now. wrapped 64 (now.acc +ℤ total now.x-iterator) ≡ wrapped 64 (total now.xs.now);
+}
+
+abbrev pub largest {𝓁} : largest-given {𝓁, _}
+largest = record {
+  loop-x = λ now. max_from now.best now.x-iterator ≡ max_from (at now.xs.now 0) (drop 1 now.xs.now);
+}
+
+abbrev pub smallest {𝓁} : smallest-given {𝓁, _}
+smallest = record {
+  loop-x = λ now. min_from now.best now.x-iterator ≡ min_from (at now.xs.now 0) (drop 1 now.xs.now);
+}
+
+abbrev pub dot_slices {𝓁} : dot_slices-given {𝓁, _}
+dot_slices = record {
+  loop-t = λ now.
+      (length now.a.now ≡ length now.b.now)
+      × (now.acc ≡ dot_upto (at now.a.now) (at now.b.now) now.t);
+}
+
+abbrev pub transpose_data {𝓁} : transpose_data-given {𝓁, _}
+transpose_data = record {
+  loop-j = λ now.
+      let entry : ℕ → ℕ → ℤ = λ j i. at now.data.now (i * now.cols + j) in
+      (length now.data.now ≡ now.rows * now.cols) × (now.out ≡ table entry now.j now.rows);
+  loop-i = λ now.
+      let entry : ℕ → ℕ → ℤ = λ j i. at now.data.now (i * now.cols + j) in
+      (length now.data.now ≡ now.rows * now.cols)
+      × (now.j < now.cols)
+      × (now.out ≡ table entry now.j now.rows ++ row (entry now.j) now.i);
+}
+
+abbrev pub matmul_data {𝓁} : matmul_data-given {𝓁, _}
+matmul_data = record {
+  loop-i = λ now.
+      let entry : ℕ → ℕ → ℤ = product_entry now.a.now now.b.now now.k now.m in
+      (length now.a.now ≡ now.n * now.k) × (length now.b.now ≡ now.k * now.m)
+      × (now.out ≡ table entry now.i now.m);
+  loop-j = λ now.
+      let entry : ℕ → ℕ → ℤ = product_entry now.a.now now.b.now now.k now.m in
+      (length now.a.now ≡ now.n * now.k) × (length now.b.now ≡ now.k * now.m)
+      × (now.i < now.n)
+      × (now.out ≡ table entry now.i now.m ++ row (entry now.i) now.j);
+  loop-t = λ now.
+      let entry : ℕ → ℕ → ℤ = product_entry now.a.now now.b.now now.k now.m in
+      (length now.a.now ≡ now.n * now.k) × (length now.b.now ≡ now.k * now.m)
+      × (now.i < now.n) × (now.j < now.m)
+      × (now.out ≡ table entry now.i now.m ++ row (entry now.i) now.j)
+      × (now.acc ≡ dot_upto (λ t. at now.a.now (now.i * now.k + t)) (λ t. at now.b.now (t * now.m + now.j)) now.t);
+}

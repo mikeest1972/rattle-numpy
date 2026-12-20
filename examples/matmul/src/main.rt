@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Matrix multiplication with rattle-numpy. `scripts/matmul_reference.py` prints the same lines
+//! from plain Python (and NumPy, if it is installed), so the two outputs can be compared.
+
+use ndarray::{NdArray, arange, from_vec, full};
+
+/// Prints a matrix one row per line, as `[[a, b], [c, d]]` would read.
+#[unconfined]
+fn show(label: &str, a: &NdArray) {
+    println!("{label}:");
+    let shape = a.shape();
+    if shape.len() != 2 {
+        println!("  (not a matrix)");
+        return;
+    }
+    for i in 0..shape[0] {
+        print!("  [");
+        for j in 0..shape[1] {
+            match a.get(&[i, j]) {
+                Some(x) => print!(" {x}"),
+                None => print!(" ?"),
+            }
+        }
+        println!(" ]");
+    }
+}
+
+/// `np.array(values).reshape(rows, cols)`
+fn matrix(rows: usize, cols: usize, values: Vec<i64>) -> Option<NdArray> {
+    match from_vec(&[rows, cols], values) {
+        Ok(a) => Some(a),
+        Err(_) => None,
+    }
+}
+
+#[unconfined]
+fn main() {
+    // A = np.arange(6).reshape(2, 3), B = np.arange(6).reshape(3, 2)
+    let (a, b) = match (arange(6).reshape(&[2, 3]), arange(6).reshape(&[3, 2])) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => return,
+    };
+    show("A", &a);
+    show("B", &b);
+
+    // A @ B == [[10, 13], [28, 40]]
+    match a.matmul(&b) {
+        Some(c) => show("A @ B", &c),
+        None => println!("A @ B: shapes don't fit"),
+    }
+
+    // A @ A.T == [[5, 14], [14, 50]]
+    if let Some(t) = a.transpose() {
+        match a.matmul(&t) {
+            Some(c) => show("A @ A.T", &c),
+            None => println!("A @ A.T: shapes don't fit"),
+        }
+    }
+
+    // A rotation by 90 degrees, applied to the point (3, 1): [[0, -1], [1, 0]] @ [[3], [1]] == [[-1], [3]]
+    if let (Some(r), Some(p)) = (matrix(2, 2, vec![0, -1, 1, 0]), matrix(2, 1, vec![3, 1])) {
+        match r.matmul(&p) {
+            Some(c) => show("rotate (3, 1) by 90 degrees", &c),
+            None => println!("rotation: shapes don't fit"),
+        }
+    }
+
+    // A @ A: (2, 3) @ (2, 3) raises ValueError in NumPy. Here it is None.
+    match a.matmul(&a) {
+        Some(_) => println!("A @ A: unexpectedly fit"),
+        None => println!("A @ A: None (NumPy raises ValueError: matmul: Input operand 1 has a mismatch)"),
+    }
+
+    // int64 wraps: [[2**62]] @ [[4]] == [[0]] in NumPy, since 2**64 wraps to 0.
+    if let (Some(big), Some(four)) = (full(&[1, 1], 1 << 62), full(&[1, 1], 4)) {
+        match big.matmul(&four) {
+            Some(c) => show("[[2**62]] @ [[4]] (wraps)", &c),
+            None => println!("wrap: shapes don't fit"),
+        }
+    }
+}

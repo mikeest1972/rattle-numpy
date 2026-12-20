@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "matmul",
+    deps = [
+        "//ndarray",
+        "@rattle//library/std",
+    ],
+)

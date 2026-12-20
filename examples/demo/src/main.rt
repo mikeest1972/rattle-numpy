@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A tour of rattle-numpy. Each line prints what the NumPy expression beside it prints.
+
+use ndarray::{NdArray, Op, arange};
+
+#[unconfined]
+fn show(label: &str, a: &NdArray) {
+    print!("{label}: shape (");
+    for &d in a.shape() {
+        print!("{d},");
+    }
+    print!(") data [");
+    for &x in a.data() {
+        print!(" {x}");
+    }
+    println!(" ]");
+}
+
+#[unconfined]
+fn main() {
+    let a = match arange(6).reshape(&[2, 3]) {
+        Ok(a) => a,
+        Err(_) => return,
+    };
+    show("a = np.arange(6).reshape(2, 3)", &a);
+
+    if let Some(t) = a.transpose() {
+        show("a.T", &t);
+        if let Some(p) = a.matmul(&t) {
+            show("a @ a.T", &p);
+        }
+    }
+
+    show("a * 10", &a.scalar(10, Op::Mul));
+    println!("a.sum() = {}", a.sum());
+    if let Some(m) = a.max() {
+        println!("a.max() = {m}");
+    }
+    match a.get(&[1, 2]) {
+        Some(x) => println!("a[1, 2] = {x}"),
+        None => println!("a[1, 2] is out of bounds"),
+    }
+    match a.get(&[2, 0]) {
+        Some(x) => println!("a[2, 0] = {x}"),
+        None => println!("a[2, 0] -> IndexError, here None"),
+    }
+}
